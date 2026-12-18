@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include <mmsystem.h>
 #include <objbase.h>
+#include <wincrypt.h>
 #include <UIAutomation.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -18,8 +19,10 @@
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr UINT TrayMessage = WM_APP + 1, DoneMessage = WM_APP + 2, CancelMessage = WM_APP + 3, StopMessage = WM_APP + 4;
+constexpr wchar_t SettingsKey[] = L"Software\\ShotOcr";
+constexpr wchar_t CookieValue[] = L"OcrCookie";
 enum class State { Idle, Selecting, Recording, Recognizing, Pasting };
-struct Job { unsigned id; Bytes data; bool voice, english; std::atomic_bool cancelled{false}; };
+struct Job { unsigned id; Bytes data; bool voice, english; std::wstring cookie; std::atomic_bool cancelled{false}; };
 struct Result { std::shared_ptr<Job> job; std::wstring text, error; };
 struct Target {
     HWND root = nullptr, focus = nullptr;
@@ -29,7 +32,7 @@ struct Target {
 struct App {
     HINSTANCE instance{}; HWND host{}, overlay{}, tip{};
     HHOOK keyboard{}, mouse{}; NOTIFYICONDATAW tray{};
-    State state = State::Idle; bool english = false, dragging = false;
+    State state = State::Idle; bool english = false, trayClickVoice = false, dragging = false;
     bool swallowSpace = false, swallowEscape = false, swallowRight = false;
     unsigned serial = 0;
     Target target;
@@ -37,7 +40,8 @@ struct App {
     HBITMAP desktop{}; int x{}, y{}, width{}, height{}; POINT anchor{}, cursor{};
     HWAVEIN input{}; WAVEHDR audioHeader{}; Bytes audio;
     ULONGLONG recordingStart{}, tipUntil{};
-    std::wstring tipText, pending;
+    std::wstring tipText, pending, youdaoCookie;
+    bool editingCookie = false;
     DWORD clipboardSequence{};
     bool clipboardWritten = false;
     std::shared_ptr<Job> active;
@@ -142,6 +146,7 @@ std::wstring errorText(const char* error) {
 void submit(Bytes bytes, bool voice) {
     a.active = std::make_shared<Job>(); a.active->id = ++a.serial;
     a.active->data = std::move(bytes); a.active->voice = voice; a.active->english = a.english;
+    a.active->cookie = a.youdaoCookie;
     a.state = State::Recognizing; tip(L"正在识别…  Esc / 右键取消");
     { std::lock_guard<std::mutex> lock(a.mutex); a.queue.push_back(a.active); }
     a.cv.notify_one();
@@ -154,7 +159,7 @@ void worker() {
           if (a.quitting) break; job = a.queue.front(); a.queue.pop_front(); }
         if (job->cancelled) continue;
         auto result = std::make_unique<Result>(); result->job = job;
-        try { result->text = recognize(job->data, job->voice, job->english, job->cancelled); }
+        try { result->text = recognize(job->data, job->voice, job->english, job->cookie, job->cancelled); }
         catch (const std::exception& e) { result->error = errorText(e.what()); }
         job->data.clear();
         if (!job->cancelled && PostMessageW(a.host, DoneMessage, 0, (LPARAM)result.get())) result.release();
@@ -162,7 +167,8 @@ void worker() {
     CoUninitialize();
 }
 void startCapture() {
-    if (busy()) return;
+    if (busy() || a.editingCookie) return;
+    if (a.youdaoCookie.empty()) { failed(L"请在托盘菜单中设置有道 Cookie"); return; }
     a.target = rememberTarget(); ShowWindow(a.tip, SW_HIDE);
     a.x = GetSystemMetrics(SM_XVIRTUALSCREEN); a.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     a.width = GetSystemMetrics(SM_CXVIRTUALSCREEN); a.height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -177,7 +183,8 @@ void startCapture() {
     SetForegroundWindow(a.overlay); SetFocus(a.overlay); InvalidateRect(a.overlay, nullptr, FALSE);
 }
 void startRecording() {
-    if (busy()) return;
+    if (busy() || a.editingCookie) return;
+    if (a.youdaoCookie.empty()) { failed(L"请在托盘菜单中设置有道 Cookie"); return; }
     a.target = rememberTarget();
     WAVEFORMATEX format{WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0};
     if (waveInOpen(&a.input, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
@@ -317,14 +324,82 @@ LRESULT CALLBACK tipProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd, message, wp, lp);
 }
+bool readSetting(const wchar_t* name) {
+    DWORD value{}, length = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, SettingsKey, name, RRF_RT_REG_DWORD, nullptr, &value, &length) == ERROR_SUCCESS && value != 0;
+}
+void writeSetting(const wchar_t* name, DWORD value) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, SettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+        RegCloseKey(key);
+    }
+}
+std::wstring readCookie() {
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, CookieValue, RRF_RT_REG_BINARY, nullptr, nullptr, &size) != ERROR_SUCCESS || !size) return {};
+    Bytes encrypted(size);
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, CookieValue, RRF_RT_REG_BINARY, nullptr, encrypted.data(), &size) != ERROR_SUCCESS) return {};
+    DATA_BLOB input{size, encrypted.data()}, output{};
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) return {};
+    std::wstring cookie;
+    if (output.cbData % sizeof(wchar_t) == 0)
+        cookie.assign(reinterpret_cast<const wchar_t*>(output.pbData), output.cbData / sizeof(wchar_t));
+    LocalFree(output.pbData);
+    return cookie;
+}
+bool saveCookie(std::wstring& cookie) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, SettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    LONG status = ERROR_INVALID_DATA;
+    if (cookie.empty()) {
+        status = RegDeleteValueW(key, CookieValue);
+        if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
+    } else {
+        DATA_BLOB input{static_cast<DWORD>(cookie.size() * sizeof(wchar_t)), reinterpret_cast<BYTE*>(cookie.data())}, output{};
+        if (CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+            status = RegSetValueExW(key, CookieValue, 0, REG_BINARY, output.pbData, output.cbData);
+            LocalFree(output.pbData);
+        }
+    }
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS;
+}
+INT_PTR CALLBACK cookieDialog(HWND hwnd, UINT message, WPARAM wp, LPARAM) {
+    if (message == WM_INITDIALOG) {
+        SetDlgItemTextW(hwnd, 1001, a.youdaoCookie.c_str());
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wp) == IDCANCEL) { EndDialog(hwnd, IDCANCEL); return TRUE; }
+    if (LOWORD(wp) != IDOK) return FALSE;
+    const int length = GetWindowTextLengthW(GetDlgItem(hwnd, 1001));
+    std::wstring cookie(length + 1, L'\0');
+    cookie.resize(GetDlgItemTextW(hwnd, 1001, cookie.data(), length + 1));
+    if (cookie.find_first_of(L"\r\n") != std::wstring::npos) {
+        MessageBoxW(hwnd, L"请输入单行 Cookie 值。", L"有道 Cookie", MB_OK | MB_ICONERROR);
+    } else if (!saveCookie(cookie)) {
+        MessageBoxW(hwnd, L"无法保存 有道 Cookie。", L"有道 Cookie", MB_OK | MB_ICONERROR);
+    } else {
+        a.youdaoCookie = std::move(cookie);
+        EndDialog(hwnd, IDOK);
+    }
+    return TRUE;
+}
 void menu() {
+    if (a.editingCookie) return;
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 10, L"截图识别  Ctrl+Shift+S");
     AppendMenuW(menu, MF_STRING, 11, L"语音识别  Ctrl+Shift+H");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (!a.english ? MF_CHECKED : 0), 12, L"语音：中文");
     AppendMenuW(menu, MF_STRING | (a.english ? MF_CHECKED : 0), 13, L"语音：English");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); AppendMenuW(menu, MF_STRING, 14, L"退出");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (!a.trayClickVoice ? MF_CHECKED : 0), 15, L"左键点击托盘图标：截图识别");
+    AppendMenuW(menu, MF_STRING | (a.trayClickVoice ? MF_CHECKED : 0), 16, L"左键点击托盘图标：语音识别");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 17, L"有道 Cookie…");
+    AppendMenuW(menu, MF_STRING, 14, L"退出");
     POINT p{}; GetCursorPos(&p); SetForegroundWindow(a.host);
     UINT id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, a.host, nullptr);
     DestroyMenu(menu); PostMessageW(a.host, WM_NULL, 0, 0);
@@ -332,12 +407,19 @@ void menu() {
     if (id == 10) startCapture(); if (id == 11) startRecording();
     if (id == 12 || id == 13) {
         a.english = id == 13;
-        HKEY key{};
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\ShotOcr", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
-            DWORD value = a.english; RegSetValueExW(key, L"English", 0, REG_DWORD, (BYTE*)&value, sizeof(value)); RegCloseKey(key);
-        }
+        writeSetting(L"English", a.english);
+    }
+    if (id == 15 || id == 16) {
+        a.trayClickVoice = id == 16;
+        writeSetting(L"TrayClickVoice", a.trayClickVoice);
     }
     if (id == 14) DestroyWindow(a.host);
+    if (id == 17) {
+        a.editingCookie = true;
+        if (DialogBoxParamW(a.instance, MAKEINTRESOURCEW(101), a.host, cookieDialog, 0) == -1)
+            tip(L"无法打开 有道 Cookie 设置");
+        a.editingCookie = false;
+    }
 }
 LRESULT CALLBACK hostProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     static UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -346,7 +428,12 @@ LRESULT CALLBACK hostProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY: if (wp == 1) startCapture(); if (wp == 2) startRecording(); return 0;
     case CancelMessage: cancel(); return 0;
     case StopMessage: finishRecording(); return 0;
-    case TrayMessage: if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) menu(); return 0;
+    case TrayMessage:
+        if (lp == WM_LBUTTONUP) {
+            if (a.trayClickVoice) startRecording();
+            else startCapture();
+        } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) menu();
+        return 0;
     case DoneMessage: {
         std::unique_ptr<Result> result((Result*)lp);
         if (!a.active || result->job != a.active || result->job->cancelled || result->job->id != a.serial) return 0;
@@ -371,8 +458,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); a.instance = instance;
     CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&a.automation));
-    DWORD english{}, length = sizeof(english);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\ShotOcr", L"English", RRF_RT_REG_DWORD, nullptr, &english, &length) == ERROR_SUCCESS) a.english = english != 0;
+    a.english = readSetting(L"English");
+    a.trayClickVoice = readSetting(L"TrayClickVoice");
+    a.youdaoCookie = readCookie();
     WNDCLASSW wc{}; wc.hInstance = instance; wc.lpfnWndProc = hostProc; wc.lpszClassName = L"ShotOcr.Host";
     RegisterClassW(&wc); wc.lpfnWndProc = overlayProc; wc.lpszClassName = L"ShotOcr.Selection"; wc.hCursor = LoadCursorW(nullptr, IDC_CROSS); RegisterClassW(&wc);
     wc.lpfnWndProc = tipProc; wc.lpszClassName = L"ShotOcr.Tip"; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); RegisterClassW(&wc);

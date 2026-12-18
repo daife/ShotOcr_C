@@ -172,6 +172,7 @@ Bytes wav(const Bytes& pcm) {
 std::wstring parseRecognition(const std::string& json, bool voice) {
     Parser parser{json}; Json j = parser.value(); parser.ws();
     if (parser.p != json.size() || j.kind != Json::Object) throw std::runtime_error("Invalid recognition response");
+    if (j.at("code").text == "401") throw std::runtime_error("请在托盘菜单中更新有道 Cookie");
     const auto& code = j.at("errorCode");
     if (code.kind != Json::Null && code.text != "0") throw std::runtime_error("Youdao error: " + code.text);
     std::string text;
@@ -194,23 +195,29 @@ std::wstring parseRecognition(const std::string& json, bool voice) {
     if (text.find('\0') != std::string::npos) throw std::runtime_error("Invalid text response");
     return wide(text);
 }
-std::wstring recognize(const Bytes& data, bool voice, bool english, const std::atomic_bool& stop) {
+std::wstring recognize(const Bytes& data, bool voice, bool english, const std::wstring& cookie, const std::atomic_bool& stop) {
     cancelled(stop);
     std::string body;
     std::wstring path, content;
     if (voice) {
         const std::string boundary = "----ShotOcrWavBoundary";
-        path = english ? L"/asr?lang=en" : L"/asr?lang=zh-CHS";
+        path = english ? L"/new/api/demo/asr?lang=en" : L"/new/api/demo/asr?lang=zh-CHS";
         content = L"Content-Type: multipart/form-data; boundary=----ShotOcrWavBoundary\r\n";
+        content += L"Referer: https://ai.youdao.com/new/product-asr.s\r\n";
         body = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"audioData\"; filename=\"record.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
         body.append((const char*)data.data(), data.size()); body += "\r\n--" + boundary + "--\r\n";
     } else {
-        path = L"/ocrapi1"; content = L"Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n";
+        path = L"/new/api/demo/ocrapi1";
+        content = L"Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
+                  L"Referer: https://ai.youdao.com/new/product-ocr-print.s\r\n";
         body = "imgBase=" + urlEncode("data:image/png;base64," + base64(data)) + "&lang=&company=";
     }
+    content += L"Accept: application/json\r\n"
+               L"Origin: https://ai.youdao.com\r\n"
+               L"Cookie: " + cookie + L"\r\n";
     Internet session(WinHttpOpen(L"ShotOcr/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
     network(WinHttpSetTimeouts(session, 10000, 10000, 15000, 15000));
-    Internet connection(WinHttpConnect(session, L"aidemo.youdao.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+    Internet connection(WinHttpConnect(session, L"ai.youdao.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
     Internet request(WinHttpOpenRequest(connection, L"POST", path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE));
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     network(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)));
@@ -219,6 +226,7 @@ std::wstring recognize(const Bytes& data, bool voice, bool english, const std::a
     cancelled(stop); network(WinHttpReceiveResponse(request, nullptr)); cancelled(stop);
     DWORD status = 0, size = sizeof(status);
     network(WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr));
+    if (status == 401) throw std::runtime_error("请在托盘菜单中更新有道 Cookie");
     if (status != 200) throw std::runtime_error("HTTP " + std::to_string(status));
     std::string response;
     for (;;) {
