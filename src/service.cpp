@@ -169,10 +169,11 @@ Bytes wav(const Bytes& pcm) {
     le(1, 2); le(1, 2); le(16000, 4); le(32000, 4); le(2, 2); le(16, 2);
     text("data"); le((unsigned)pcm.size(), 4); out.insert(out.end(), pcm.begin(), pcm.end()); return out;
 }
+struct Unauthorized : std::runtime_error { Unauthorized() : std::runtime_error("请在托盘菜单中更新有道 Cookie") {} };
 std::wstring parseRecognition(const std::string& json, bool voice) {
     Parser parser{json}; Json j = parser.value(); parser.ws();
     if (parser.p != json.size() || j.kind != Json::Object) throw std::runtime_error("Invalid recognition response");
-    if (j.at("code").text == "401") throw std::runtime_error("请在托盘菜单中更新有道 Cookie");
+    if (j.at("code").text == "401") throw Unauthorized();
     const auto& code = j.at("errorCode");
     if (code.kind != Json::Null && code.text != "0") throw std::runtime_error("Youdao error: " + code.text);
     std::string text;
@@ -195,7 +196,73 @@ std::wstring parseRecognition(const std::string& json, bool voice) {
     if (text.find('\0') != std::string::npos) throw std::runtime_error("Invalid text response");
     return wide(text);
 }
-std::wstring recognize(const Bytes& data, bool voice, bool english, const std::wstring& cookie, const std::atomic_bool& stop) {
+namespace {
+void mergeCookie(std::wstring& cookie, const std::wstring& header) {
+    auto pair = header.substr(0, header.find(L';'));
+    auto eq = pair.find(L'=');
+    if (!eq || eq == std::wstring::npos) return;
+    auto name = pair.substr(0, eq + 1);
+    std::wstring merged;
+    for (size_t pos = 0; pos < cookie.size();) {
+        auto end = cookie.find(L';', pos);
+        if (cookie.compare(pos, name.size(), name) != 0) {
+            if (!merged.empty()) merged += L"; ";
+            merged.append(cookie, pos, end - pos);
+        }
+        if (end == std::wstring::npos) break;
+        pos = cookie.find_first_not_of(L" \t", end + 1);
+    }
+    if (pair != name && header.find(L"; Max-Age=0") == std::wstring::npos) {
+        if (!merged.empty()) merged += L"; ";
+        merged += pair;
+    }
+    cookie = std::move(merged);
+}
+
+std::string sendRequest(const wchar_t* path, std::wstring content, std::string& body,
+                        std::wstring& cookie, const std::atomic_bool& stop) {
+    cancelled(stop);
+    if (cookie.empty()) throw Unauthorized();
+    content += L"Cookie: " + cookie + L"\r\n";
+    Internet session(WinHttpOpen(L"ShotOcr/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
+    if (body.empty()) network(WinHttpSetTimeouts(session, 3000, 3000, 3000, 3000));
+    else network(WinHttpSetTimeouts(session, 10000, 10000, 15000, 15000));
+    Internet connection(WinHttpConnect(session, L"ai.youdao.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+    Internet request(WinHttpOpenRequest(connection, body.empty() ? L"GET" : L"POST", path, nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE));
+    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    network(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)));
+    cancelled(stop);
+    network(WinHttpSendRequest(request, content.c_str(), (DWORD)-1, body.data(), (DWORD)body.size(), (DWORD)body.size(), 0));
+    cancelled(stop); network(WinHttpReceiveResponse(request, nullptr)); cancelled(stop);
+    DWORD status = 0, size = sizeof(status);
+    network(WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr));
+    if (status == 401) throw Unauthorized();
+    if (status != 200) throw std::runtime_error("HTTP " + std::to_string(status));
+    for (DWORD index = 0;;) {
+        wchar_t header[8192];
+        size = sizeof(header);
+        if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_SET_COOKIE, nullptr, header, &size, &index)) break;
+        mergeCookie(cookie, header);
+    }
+    if (body.empty()) return {};
+    std::string response;
+    for (;;) {
+        cancelled(stop); char buffer[8192]; DWORD read = 0;
+        network(WinHttpReadData(request, buffer, sizeof(buffer), &read));
+        if (!read) break;
+        if (response.size() + read > 2 * 1024 * 1024) throw std::runtime_error("Response too large");
+        response.append(buffer, read);
+    }
+    cancelled(stop); return response;
+}
+}
+
+void refreshCookie(std::wstring& cookie) {
+    std::string empty;
+    sendRequest(L"/new/product-ocr-print.s", L"", empty, cookie, false);
+}
+
+std::wstring recognize(const Bytes& data, bool voice, bool english, std::wstring& cookie, const std::atomic_bool& stop) {
     cancelled(stop);
     std::string body;
     std::wstring path, content;
@@ -212,29 +279,12 @@ std::wstring recognize(const Bytes& data, bool voice, bool english, const std::w
                   L"Referer: https://ai.youdao.com/new/product-ocr-print.s\r\n";
         body = "imgBase=" + urlEncode("data:image/png;base64," + base64(data)) + "&lang=&company=";
     }
-    content += L"Accept: application/json\r\n"
-               L"Origin: https://ai.youdao.com\r\n"
-               L"Cookie: " + cookie + L"\r\n";
-    Internet session(WinHttpOpen(L"ShotOcr/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
-    network(WinHttpSetTimeouts(session, 10000, 10000, 15000, 15000));
-    Internet connection(WinHttpConnect(session, L"ai.youdao.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
-    Internet request(WinHttpOpenRequest(connection, L"POST", path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE));
-    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    network(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)));
-    cancelled(stop);
-    network(WinHttpSendRequest(request, content.c_str(), (DWORD)-1, body.data(), (DWORD)body.size(), (DWORD)body.size(), 0));
-    cancelled(stop); network(WinHttpReceiveResponse(request, nullptr)); cancelled(stop);
-    DWORD status = 0, size = sizeof(status);
-    network(WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr));
-    if (status == 401) throw std::runtime_error("请在托盘菜单中更新有道 Cookie");
-    if (status != 200) throw std::runtime_error("HTTP " + std::to_string(status));
-    std::string response;
-    for (;;) {
-        cancelled(stop); char buffer[8192]; DWORD read = 0;
-        network(WinHttpReadData(request, buffer, sizeof(buffer), &read));
-        if (!read) break;
-        if (response.size() + read > 2 * 1024 * 1024) throw std::runtime_error("Response too large");
-        response.append(buffer, read);
+    content += L"Accept: application/json\r\nOrigin: https://ai.youdao.com\r\n";
+    auto attempt = [&] { return parseRecognition(sendRequest(path.c_str(), content, body, cookie, stop), voice); };
+    try { return attempt(); }
+    catch (const Unauthorized&) {
+        cancelled(stop);
+        refreshCookie(cookie);
+        return attempt();
     }
-    cancelled(stop); return parseRecognition(response, voice);
 }

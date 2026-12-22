@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <chrono>
 
 #ifndef _WIN64
 #error ShotOcr supports Windows x64 only
@@ -22,7 +23,7 @@ constexpr UINT TrayMessage = WM_APP + 1, DoneMessage = WM_APP + 2, CancelMessage
 constexpr wchar_t SettingsKey[] = L"Software\\ShotOcr";
 constexpr wchar_t CookieValue[] = L"OcrCookie";
 enum class State { Idle, Selecting, Recording, Recognizing, Pasting };
-struct Job { unsigned id; Bytes data; bool voice, english; std::wstring cookie; std::atomic_bool cancelled{false}; };
+struct Job { unsigned id; Bytes data; bool voice, english; std::atomic_bool cancelled{false}; };
 struct Result { std::shared_ptr<Job> job; std::wstring text, error; };
 struct Target {
     HWND root = nullptr, focus = nullptr;
@@ -146,21 +147,42 @@ std::wstring errorText(const char* error) {
 void submit(Bytes bytes, bool voice) {
     a.active = std::make_shared<Job>(); a.active->id = ++a.serial;
     a.active->data = std::move(bytes); a.active->voice = voice; a.active->english = a.english;
-    a.active->cookie = a.youdaoCookie;
     a.state = State::Recognizing; tip(L"正在识别…  Esc / 右键取消");
     { std::lock_guard<std::mutex> lock(a.mutex); a.queue.push_back(a.active); }
     a.cv.notify_one();
+}
+bool saveCookie(std::wstring& cookie);
+std::wstring currentCookie() {
+    std::lock_guard<std::mutex> lock(a.mutex);
+    return a.youdaoCookie;
+}
+bool updateCookie(std::wstring& cookie, const std::wstring* previous = nullptr) {
+    std::lock_guard<std::mutex> lock(a.mutex);
+    if (previous && *previous != a.youdaoCookie) return false;
+    if (!saveCookie(cookie)) return false;
+    a.youdaoCookie = std::move(cookie);
+    return true;
 }
 void worker() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         std::shared_ptr<Job> job;
-        { std::unique_lock<std::mutex> lock(a.mutex); a.cv.wait(lock, [] { return a.quitting || !a.queue.empty(); });
-          if (a.quitting) break; job = a.queue.front(); a.queue.pop_front(); }
-        if (job->cancelled) continue;
+        {
+            std::unique_lock<std::mutex> lock(a.mutex);
+            a.cv.wait_for(lock, std::chrono::hours(2), [] { return a.quitting || !a.queue.empty(); });
+            if (a.quitting) break;
+            if (!a.queue.empty()) { job = a.queue.front(); a.queue.pop_front(); }
+        }
+        if (job && job->cancelled) continue;
+        const auto previous = currentCookie();
+        auto cookie = previous;
         auto result = std::make_unique<Result>(); result->job = job;
-        try { result->text = recognize(job->data, job->voice, job->english, job->cookie, job->cancelled); }
-        catch (const std::exception& e) { result->error = errorText(e.what()); }
+        try {
+            if (job) result->text = recognize(job->data, job->voice, job->english, cookie, job->cancelled);
+            else if (!cookie.empty()) refreshCookie(cookie);
+        } catch (const std::exception& e) { result->error = errorText(e.what()); }
+        if (cookie != previous) updateCookie(cookie, &previous);
+        if (!job) continue;
         job->data.clear();
         if (!job->cancelled && PostMessageW(a.host, DoneMessage, 0, (LPARAM)result.get())) result.release();
     }
@@ -168,7 +190,7 @@ void worker() {
 }
 void startCapture() {
     if (busy() || a.editingCookie) return;
-    if (a.youdaoCookie.empty()) { failed(L"请在托盘菜单中设置有道 Cookie"); return; }
+    if (currentCookie().empty()) { failed(L"请在托盘菜单中设置有道 Cookie"); return; }
     a.target = rememberTarget(); ShowWindow(a.tip, SW_HIDE);
     a.x = GetSystemMetrics(SM_XVIRTUALSCREEN); a.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     a.width = GetSystemMetrics(SM_CXVIRTUALSCREEN); a.height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -184,7 +206,7 @@ void startCapture() {
 }
 void startRecording() {
     if (busy() || a.editingCookie) return;
-    if (a.youdaoCookie.empty()) { failed(L"请在托盘菜单中设置有道 Cookie"); return; }
+    if (currentCookie().empty()) { failed(L"请在托盘菜单中设置有道 Cookie"); return; }
     a.target = rememberTarget();
     WAVEFORMATEX format{WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0};
     if (waveInOpen(&a.input, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
@@ -367,7 +389,7 @@ bool saveCookie(std::wstring& cookie) {
 }
 INT_PTR CALLBACK cookieDialog(HWND hwnd, UINT message, WPARAM wp, LPARAM) {
     if (message == WM_INITDIALOG) {
-        SetDlgItemTextW(hwnd, 1001, a.youdaoCookie.c_str());
+        SetDlgItemTextW(hwnd, 1001, currentCookie().c_str());
         return TRUE;
     }
     if (message != WM_COMMAND) return FALSE;
@@ -378,10 +400,9 @@ INT_PTR CALLBACK cookieDialog(HWND hwnd, UINT message, WPARAM wp, LPARAM) {
     cookie.resize(GetDlgItemTextW(hwnd, 1001, cookie.data(), length + 1));
     if (cookie.find_first_of(L"\r\n") != std::wstring::npos) {
         MessageBoxW(hwnd, L"请输入单行 Cookie 值。", L"有道 Cookie", MB_OK | MB_ICONERROR);
-    } else if (!saveCookie(cookie)) {
+    } else if (!updateCookie(cookie)) {
         MessageBoxW(hwnd, L"无法保存 有道 Cookie。", L"有道 Cookie", MB_OK | MB_ICONERROR);
     } else {
-        a.youdaoCookie = std::move(cookie);
         EndDialog(hwnd, IDOK);
     }
     return TRUE;
