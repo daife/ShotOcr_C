@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <map>
+#include <algorithm>
 #include <stdexcept>
 #include <cstring>
 #include <cctype>
@@ -134,7 +135,7 @@ std::string urlEncode(const std::string& s) {
     }
     return out;
 }
-Bytes png(HBITMAP bitmap, RECT r) {
+Image encodeImage(HBITMAP bitmap, RECT r, int jpegEdge) {
     ComPtr<IWICImagingFactory> factory;
     check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
     ComPtr<IWICBitmap> source;
@@ -143,23 +144,40 @@ Bytes png(HBITMAP bitmap, RECT r) {
     check(factory->CreateBitmapClipper(&clip));
     WICRect wr{r.left, r.top, r.right - r.left, r.bottom - r.top};
     check(clip->Initialize(source.Get(), &wr));
+    ComPtr<IWICBitmapSource> pixels = clip;
+    int edge = std::max(wr.Width, wr.Height);
+    if (jpegEdge > 0 && edge > jpegEdge) {
+        wr.Width = MulDiv(wr.Width, jpegEdge, edge);
+        wr.Height = MulDiv(wr.Height, jpegEdge, edge);
+        ComPtr<IWICBitmapScaler> scaler;
+        check(factory->CreateBitmapScaler(&scaler));
+        check(scaler->Initialize(clip.Get(), wr.Width, wr.Height, WICBitmapInterpolationModeFant));
+        pixels = scaler;
+    }
     ComPtr<IStream> stream;
     check(CreateStreamOnHGlobal(nullptr, TRUE, &stream));
     ComPtr<IWICBitmapEncoder> encoder;
-    check(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder));
+    check(factory->CreateEncoder(jpegEdge ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng, nullptr, &encoder));
     check(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache));
     ComPtr<IWICBitmapFrameEncode> frame;
-    check(encoder->CreateNewFrame(&frame, nullptr));
-    check(frame->Initialize(nullptr));
+    ComPtr<IPropertyBag2> options;
+    check(encoder->CreateNewFrame(&frame, &options));
+    if (jpegEdge) {
+        PROPBAG2 property{}; wchar_t name[] = L"ImageQuality"; property.pstrName = name;
+        VARIANT quality{}; quality.vt = VT_R4; quality.fltVal = 0.85f;
+        check(options->Write(1, &property, &quality));
+    }
+    check(frame->Initialize(options.Get()));
     check(frame->SetSize(wr.Width, wr.Height));
     WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
     check(frame->SetPixelFormat(&format));
-    check(frame->WriteSource(clip.Get(), nullptr)); check(frame->Commit()); check(encoder->Commit());
+    check(frame->WriteSource(pixels.Get(), nullptr)); check(frame->Commit()); check(encoder->Commit());
     STATSTG stat{}; check(stream->Stat(&stat, STATFLAG_NONAME));
     HGLOBAL memory{}; check(GetHGlobalFromStream(stream.Get(), &memory));
     auto ptr = static_cast<const unsigned char*>(GlobalLock(memory));
-    if (!ptr) throw std::runtime_error("PNG memory failed");
-    Bytes data(ptr, ptr + stat.cbSize.LowPart); GlobalUnlock(memory); return data;
+    if (!ptr) throw std::runtime_error("Image memory failed");
+    Bytes data(ptr, ptr + stat.cbSize.LowPart); GlobalUnlock(memory);
+    return {std::move(data), wr.Width * wr.Height > 1280 * 32 * 32};
 }
 Bytes wav(const Bytes& pcm) {
     Bytes out;
@@ -220,14 +238,16 @@ void mergeCookie(std::wstring& cookie, const std::wstring& header) {
 }
 
 std::string sendRequest(const wchar_t* path, std::wstring content, std::string& body,
-                        std::wstring& cookie, const std::atomic_bool& stop) {
+                        std::wstring* cookie, const std::atomic_bool& stop, const wchar_t* host = L"ai.youdao.com") {
     cancelled(stop);
-    if (cookie.empty()) throw Unauthorized();
-    content += L"Cookie: " + cookie + L"\r\n";
+    if (cookie) {
+        if (cookie->empty()) throw Unauthorized();
+        content += L"Cookie: " + *cookie + L"\r\n";
+    }
     Internet session(WinHttpOpen(L"ShotOcr/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
     if (body.empty()) network(WinHttpSetTimeouts(session, 3000, 3000, 3000, 3000));
-    else network(WinHttpSetTimeouts(session, 10000, 10000, 15000, 15000));
-    Internet connection(WinHttpConnect(session, L"ai.youdao.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+    else network(WinHttpSetTimeouts(session, 10000, 10000, 15000, cookie ? 15000 : 60000));
+    Internet connection(WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0));
     Internet request(WinHttpOpenRequest(connection, body.empty() ? L"GET" : L"POST", path, nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE));
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     network(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)));
@@ -236,13 +256,13 @@ std::string sendRequest(const wchar_t* path, std::wstring content, std::string& 
     cancelled(stop); network(WinHttpReceiveResponse(request, nullptr)); cancelled(stop);
     DWORD status = 0, size = sizeof(status);
     network(WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr));
-    if (status == 401) throw Unauthorized();
+    if (cookie && status == 401) throw Unauthorized();
     if (status != 200) throw std::runtime_error("HTTP " + std::to_string(status));
-    for (DWORD index = 0;;) {
+    for (DWORD index = 0; cookie;) {
         wchar_t header[8192];
         size = sizeof(header);
         if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_SET_COOKIE, nullptr, header, &size, &index)) break;
-        mergeCookie(cookie, header);
+        mergeCookie(*cookie, header);
     }
     if (body.empty()) return {};
     std::string response;
@@ -259,7 +279,7 @@ std::string sendRequest(const wchar_t* path, std::wstring content, std::string& 
 
 void refreshCookie(std::wstring& cookie) {
     std::string empty;
-    sendRequest(L"/new/product-ocr-print.s", L"", empty, cookie, false);
+    sendRequest(L"/new/product-ocr-print.s", L"", empty, &cookie, false);
 }
 
 std::wstring recognize(const Bytes& data, bool voice, bool english, std::wstring& cookie, const std::atomic_bool& stop) {
@@ -280,11 +300,117 @@ std::wstring recognize(const Bytes& data, bool voice, bool english, std::wstring
         body = "imgBase=" + urlEncode("data:image/png;base64," + base64(data)) + "&lang=&company=";
     }
     content += L"Accept: application/json\r\nOrigin: https://ai.youdao.com\r\n";
-    auto attempt = [&] { return parseRecognition(sendRequest(path.c_str(), content, body, cookie, stop), voice); };
+    auto attempt = [&] { return parseRecognition(sendRequest(path.c_str(), content, body, &cookie, stop), voice); };
     try { return attempt(); }
     catch (const Unauthorized&) {
         cancelled(stop);
         refreshCookie(cookie);
         return attempt();
     }
+}
+
+namespace {
+std::string quoteJson(const std::wstring& value) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(), nullptr, 0, nullptr, nullptr);
+    std::string bytes(n, 0), out = "\"";
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(), bytes.data(), n, nullptr, nullptr);
+    for (unsigned char ch : bytes) {
+        if (ch < 32) {
+            char escape[7]; sprintf_s(escape, "\\u%04x", ch); out += escape;
+        } else {
+            if (ch == '"' || ch == '\\') out += '\\';
+            out += ch;
+        }
+    }
+    return out + '"';
+}
+Json objectJson(const std::string& input) {
+    Parser parser{input};
+    auto value = parser.value(); parser.ws();
+    if (parser.p != input.size() || value.kind != Json::Object) parser.bad();
+    return value;
+}
+}
+
+std::string serialize(const Profile& p) {
+    auto flag = [](bool b) { return b ? "true" : "false"; };
+    return std::string("{\n") +
+        "  \"ocrAli\": " + flag(p.ocrAli) + ",\n" +
+        "  \"voiceAli\": " + flag(p.voiceAli) + ",\n" +
+        "  \"english\": " + flag(p.english) + ",\n" +
+        "  \"trayClickVoice\": " + flag(p.trayClickVoice) + ",\n" +
+        "  \"screen\": " + std::to_string(p.screen) + ",\n" +
+        "  \"model\": " + quoteJson(p.model) + ",\n" +
+        "  \"workspace\": " + quoteJson(p.workspace) + ",\n" +
+        "  \"ocrEffort\": " + quoteJson(p.ocrEffort) + ",\n" +
+        "  \"voiceEffort\": " + quoteJson(p.voiceEffort) + ",\n" +
+        "  \"ocrSystem\": " + quoteJson(p.ocrSystem) + ",\n" +
+        "  \"ocrUser\": " + quoteJson(p.ocrUser) + ",\n" +
+        "  \"voiceSystem\": " + quoteJson(p.voiceSystem) + ",\n" +
+        "  \"before\": " + quoteJson(p.before) + ",\n" +
+        "  \"after\": " + quoteJson(p.after) + "\n}\n";
+}
+Profile parseProfile(const std::string& json) {
+    auto j = objectJson(json);
+    Profile p;
+    p.ocrAli = j.at("ocrAli").text == "true";
+    p.voiceAli = j.at("voiceAli").text == "true";
+    p.english = j.at("english").text == "true";
+    p.trayClickVoice = j.at("trayClickVoice").text == "true";
+    p.screen = std::stoi(j.at("screen").text);
+    p.model = wide(j.at("model").text);
+    p.workspace = wide(j.at("workspace").text);
+    if (j.object.count("ocrEffort")) p.ocrEffort = wide(j.at("ocrEffort").text);
+    if (j.object.count("voiceEffort")) p.voiceEffort = wide(j.at("voiceEffort").text);
+    p.ocrSystem = wide(j.at("ocrSystem").text);
+    p.ocrUser = wide(j.at("ocrUser").text);
+    p.voiceSystem = wide(j.at("voiceSystem").text);
+    p.before = wide(j.at("before").text);
+    p.after = wide(j.at("after").text);
+    return p;
+}
+
+std::wstring bailian(const Profile& p, const std::wstring& key, const Image& image,
+                     const Bytes& audio, const std::atomic_bool& stop) {
+    bool voice = !audio.empty();
+    const char* field = voice ? "transcript" : "text";
+    std::wstring system = voice ? p.voiceSystem : p.ocrSystem;
+    const std::wstring format = voice ? L"仅输出 JSON，格式为 {\"transcript\":\"转写结果\"}。"
+                                      : L"仅输出 JSON，格式为 {\"text\":\"识别结果\"}。";
+    if (system.find(format) == std::wstring::npos) {
+        if (!system.empty()) system += L"\n";
+        system += format;
+    }
+    std::string body = "{\"model\":" + quoteJson(p.model) +
+        R"(,"reasoning_effort":)" + quoteJson(voice ? p.voiceEffort : p.ocrEffort) +
+        R"(,"response_format":{"type":"json_object"},)";
+    if (image.high) body += R"("vl_high_resolution_images":true,)";
+    body += R"("messages":[{"role":"system","content":)" + quoteJson(system) +
+            R"(},{"role":"user","content":[)";
+    auto text = [&](const std::wstring& prompt) {
+        if (!prompt.empty()) body += R"({"type":"text","text":)" + quoteJson(prompt) + "},";
+    };
+    text(voice ? p.before : p.ocrUser);
+    if (!image.bytes.empty()) {
+        body += R"({"type":"image_url","image_url":{"url":"data:image/)";
+        body += voice ? "jpeg" : "png";
+        body += ";base64," + base64(image.bytes) + "\"}},";
+    }
+    if (voice) {
+        text(p.after);
+        body += R"({"type":"input_audio","input_audio":{"format":"wav","data":"data:audio/wav;base64,)" +
+                base64(audio) + "\"}},";
+    }
+    body.pop_back();
+    body += "]}]}";
+    auto host = p.workspace + L".cn-beijing.maas.aliyuncs.com";
+    auto response = sendRequest(L"/compatible-mode/v1/chat/completions",
+        L"Content-Type: application/json\r\nAuthorization: Bearer " + key + L"\r\n", body, nullptr, stop, host.c_str());
+    auto root = objectJson(response);
+    auto& choices = root.at("choices").array;
+    if (choices.empty()) throw std::runtime_error("百炼未返回结果");
+    auto result = objectJson(choices.front().at("message").at("content").text);
+    if (result.at(field).kind != Json::String) throw std::runtime_error("百炼返回字段不匹配");
+    if (result.at(field).text.empty()) throw std::runtime_error("未识别到内容");
+    return wide(result.at(field).text);
 }
