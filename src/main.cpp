@@ -71,21 +71,19 @@ Target rememberTarget() {
     Target t; t.root = GetForegroundWindow();
     GUITHREADINFO gi{sizeof(gi)};
     if (GetGUIThreadInfo(GetWindowThreadProcessId(t.root, nullptr), &gi)) {
-        t.focus = gi.hwndFocus; t.editable = gi.hwndCaret != nullptr;
+        t.focus = gi.hwndFocus;
+        // Custom editors may expose a focused window without a system caret.
+        t.editable = t.focus && t.root != a.host;
     }
     if (a.automation && SUCCEEDED(a.automation->GetFocusedElement(&t.element)) && t.element) {
         CONTROLTYPEID type{}; t.element->get_CurrentControlType(&type);
         ComPtr<IUIAutomationValuePattern> value;
         if (SUCCEEDED(t.element->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&value))) && value) {
-            BOOL readonly = TRUE; value->get_CurrentIsReadOnly(&readonly);
-            t.editable = t.editable || !readonly;
+            BOOL readonly = FALSE;
+            if (SUCCEEDED(value->get_CurrentIsReadOnly(&readonly)) && readonly) t.editable = false;
         }
-        if (!value && type == UIA_EditControlTypeId) t.editable = true;
-        ComPtr<IUIAutomationTextPattern2> text;
-        if (SUCCEEDED(t.element->GetCurrentPatternAs(UIA_TextPattern2Id, IID_PPV_ARGS(&text))) && text) {
-            BOOL active = FALSE; ComPtr<IUIAutomationTextRange> caret;
-            if (SUCCEEDED(text->GetCaretRange(&active, &caret)) && active) t.editable = true;
-        }
+        if (type == UIA_ButtonControlTypeId || type == UIA_MenuItemControlTypeId ||
+            type == UIA_ListItemControlTypeId || type == UIA_TreeItemControlTypeId) t.editable = false;
     }
     // Desktop/shell surfaces have no input target even when their view owns focus.
     if (!t.root || t.root == GetDesktopWindow() || t.root == GetShellWindow()) t.editable = false;
@@ -107,7 +105,8 @@ bool targetStillFocused() {
     if (!GetGUIThreadInfo(GetWindowThreadProcessId(a.target.root, nullptr), &gi) || gi.hwndFocus != a.target.focus) return false;
     if (a.target.element && a.automation) {
         ComPtr<IUIAutomationElement> now; BOOL same = FALSE;
-        if (FAILED(a.automation->GetFocusedElement(&now)) || !now || FAILED(a.automation->CompareElements(a.target.element.Get(), now.Get(), &same)) || !same) return false;
+        if (SUCCEEDED(a.automation->GetFocusedElement(&now)) && now &&
+            SUCCEEDED(a.automation->CompareElements(a.target.element.Get(), now.Get(), &same)) && !same) return false;
     }
     return true;
 }
