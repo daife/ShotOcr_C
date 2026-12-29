@@ -480,7 +480,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     a.tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ShotOcr.Tip", L"ShotOcr", WS_POPUP, 0, 0, 0, 0, a.host, nullptr, instance, nullptr);
     a.tray.cbSize = sizeof(a.tray); a.tray.hWnd = a.host; a.tray.uID = 1;
     a.tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; a.tray.uCallbackMessage = TrayMessage;
-    a.tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wcscpy_s(a.tray.szTip, L"ShotOcr · Ctrl+Shift+S 截图 · Ctrl+Shift+H 语音");
+    a.tray.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    wcscpy_s(a.tray.szTip, L"ShotOcr · Ctrl+Shift+S 截图 · Ctrl+Shift+H 语音");
     a.keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, instance, 0);
     a.mouse = SetWindowsHookExW(WH_MOUSE_LL, mouseHook, instance, 0);
     bool ready = a.host && a.overlay && a.tip && a.keyboard && a.mouse && Shell_NotifyIconW(NIM_ADD, &a.tray);
