@@ -333,10 +333,13 @@ Json objectJson(const std::string& input) {
 }
 
 std::string serialize(const Profile& p) {
+    auto name = [](Provider p) {
+        return p == Provider::DeepSeek ? "deepseek" : p == Provider::Bailian ? "bailian" : "youdao";
+    };
     auto flag = [](bool b) { return b ? "true" : "false"; };
     return std::string("{\n") +
-        "  \"ocrAli\": " + flag(p.ocrAli) + ",\n" +
-        "  \"voiceAli\": " + flag(p.voiceAli) + ",\n" +
+        "  \"ocrProvider\": \"" + name(p.ocr) + "\",\n" +
+        "  \"voiceProvider\": \"" + name(p.voice) + "\",\n" +
         "  \"english\": " + flag(p.english) + ",\n" +
         "  \"trayClickVoice\": " + flag(p.trayClickVoice) + ",\n" +
         "  \"screen\": " + std::to_string(p.screen) + ",\n" +
@@ -353,8 +356,14 @@ std::string serialize(const Profile& p) {
 Profile parseProfile(const std::string& json) {
     auto j = objectJson(json);
     Profile p;
-    p.ocrAli = j.at("ocrAli").text == "true";
-    p.voiceAli = j.at("voiceAli").text == "true";
+    auto provider = [&](const char* field, const char* legacy) {
+        const auto& name = j.at(field).text;
+        if (name == "deepseek") return Provider::DeepSeek;
+        if (name == "bailian" || (name.empty() && j.at(legacy).text == "true")) return Provider::Bailian;
+        return Provider::Youdao;
+    };
+    p.ocr = provider("ocrProvider", "ocrAli");
+    p.voice = provider("voiceProvider", "voiceAli");
     p.english = j.at("english").text == "true";
     p.trayClickVoice = j.at("trayClickVoice").text == "true";
     p.screen = std::stoi(j.at("screen").text);
@@ -368,6 +377,41 @@ Profile parseProfile(const std::string& json) {
     p.before = wide(j.at("before").text);
     p.after = wide(j.at("after").text);
     return p;
+}
+
+std::wstring deepseek(const std::wstring& key, const Bytes& data, bool voice, const std::atomic_bool& stop) {
+    const std::string part = "------ShotOcrBoundary\r\nContent-Disposition: form-data; name=\"";
+    std::string body;
+    if (!voice) body = part + "purpose\"\r\n\r\ntext_recognition\r\n";
+    body += part + "file\"; filename=\"";
+    body += voice ? "record.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+                  : "shot.png\"\r\nContent-Type: image/png\r\n\r\n";
+    body.append((const char*)data.data(), data.size());
+    body += "\r\n------ShotOcrBoundary--\r\n";
+    auto root = objectJson(sendRequest(voice ? L"/v1/tools/asr" : L"/v1/tools/ocr",
+        L"Content-Type: multipart/form-data; boundary=----ShotOcrBoundary\r\nAuthorization: Bearer " +
+        key + L"\r\n", body, nullptr, stop, L"api.deepseek.com"));
+    std::string text;
+    if (voice) text = root.at("text").text;
+    else for (const auto& page : root.at("pages").array) {
+        if (page.at("finish_reason").text == "length") throw std::runtime_error("DeepSeek OCR 结果被截断");
+        if (!text.empty()) text += '\n';
+        text += page.at("text").text;
+    }
+    if (!voice) {
+        auto strip = [&](const std::string& start, const std::string& end) {
+            size_t pos = 0;
+            while ((pos = text.find(start, pos)) != std::string::npos) {
+                auto last = text.find(end, pos + start.size());
+                if (last == std::string::npos) break;
+                text.erase(pos, last + end.size() - pos);
+            }
+        };
+        strip("<｜ref｜>", "<｜/ref｜>");
+        strip("<｜box｜>", "<｜/box｜>");
+    }
+    if (text.find_first_not_of(" \r\n\t") == std::string::npos) throw std::runtime_error("未识别到内容");
+    return wide(text);
 }
 
 std::wstring bailian(const Profile& p, const std::wstring& key, const Image& image,

@@ -7,8 +7,10 @@
 using Bytes = std::vector<unsigned char>;
 std::string base64(const Bytes& bytes);
 std::string urlEncode(const std::string& text);
+enum class Provider { Youdao, Bailian, DeepSeek };
 struct Profile {
-    bool ocrAli = false, voiceAli = false, english = false, trayClickVoice = false;
+    Provider ocr = Provider::Youdao, voice = Provider::Youdao;
+    bool english = false, trayClickVoice = false;
     int screen = 1440; // 0 disables capture, -1 preserves the original size
     std::wstring model = L"qwen3.8-omni-flash", workspace;
     std::wstring ocrEffort = L"none", voiceEffort = L"none";
@@ -22,6 +24,7 @@ struct Image { Bytes bytes; bool high = false; };
 Image encodeImage(HBITMAP bitmap, RECT area, int jpegEdge = 0);
 std::wstring bailian(const Profile& profile, const std::wstring& key, const Image& image,
                      const Bytes& audio, const std::atomic_bool& stop);
+std::wstring deepseek(const std::wstring& key, const Bytes& data, bool voice, const std::atomic_bool& stop);
 Bytes wav(const Bytes& pcm);
 std::wstring parseRecognition(const std::string& json, bool voice);
 void refreshCookie(std::wstring& cookie);

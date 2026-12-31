@@ -2,7 +2,7 @@
 #include "service.h"
 
 struct Settings {
-    std::wstring name, key, cookie;
+    std::wstring name, key, cookie, deepKey;
     Profile profile;
 };
 Settings loadSettings();

@@ -19,8 +19,9 @@ Windows 10（1703+）/ 11 x64 原生托盘工具。C++17 + Win32，无第三方�
 托盘右键第一项「配置文件」可切换场景。「设置」中可新建、复制、重命名、删除和编辑场景，点击保存生效。每份配置独立选择 OCR 和语音渠道，默认均为有道。托盘左键动作和有道语音语言也随场景切换。
 
 - 有道：在设置中粘贴登录后有道网页识别请求的完整 Cookie 值（省略 `Cookie:`）。使用有道时，程序空闲两小时后保活，遇到 401 时刷新并重试一次。
+- DeepSeek：在设置中填写全局共享的 DeepSeek API Key。[OCR](https://api-docs.deepseek.com/zh-cn/guides/ocr/) 上传框选 PNG，移除定位标记和坐标。[语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/) 仅上传 WAV，自动识别语言。
 - 阿里百炼：填写北京地域 WorkspaceId、API Key 和 Model ID（默认 `qwen3.8-omni-flash`）。OCR 与语音共用连接参数。「OCR思考」和「语音思考」独立设置，可选 `none`（默认关闭）、`low`、`medium`、`xhigh`。使用 JSON 模式，分别读取 `text` 和 `transcript`。
-- 新建场景预填系统提示词。清空后仅保留程序固定的 JSON 格式要求。灰色文字仅作示例。语音用户提示词 1 可填写业务场景、可能涉及词汇，提示词 2 可补充处理要求。
+- 百炼新建场景预填系统提示词。清空后仅保留程序固定的 JSON 格式要求。灰色文字仅作示例。语音用户提示词 1 可填写业务场景、可能涉及词汇，提示词 2 可补充处理要求。
 - **百炼语音默认随录音上传鼠标所在显示器的截图**，在录音提示出现前截取。可选不上传、最长边 720 / 1080 / 1440（默认）/ 1920 px 或原图尺寸。截图等比缩小，JPEG 质量 85。百炼 OCR 使用框选原图。图片超过 1,310,720 像素时自动开启高清模式。
 
 场景 JSON 和当前选择保存在 `%LOCALAPPDATA%\ShotOcr\Profiles`。Cookie 和 API Key 全局共享，使用 Windows DPAPI 加密后存入 `HKCU\Software\ShotOcr`，留空保存可清除。

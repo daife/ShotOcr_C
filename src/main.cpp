@@ -148,7 +148,9 @@ void submit(Image image, Bytes audio = {}) {
     a.active = std::make_shared<Job>(); a.active->id = ++a.serial;
     a.active->voice = !audio.empty();
     a.active->image = std::move(image); a.active->audio = std::move(audio);
-    a.active->profile = a.settings.profile; a.active->key = a.settings.key;
+    a.active->profile = a.settings.profile;
+    auto provider = a.active->voice ? a.settings.profile.voice : a.settings.profile.ocr;
+    a.active->key = provider == Provider::DeepSeek ? a.settings.deepKey : a.settings.key;
     a.state = State::Recognizing; tip(L"正在识别…  Esc / 右键取消");
     { std::lock_guard<std::mutex> lock(a.mutex); a.queue.push_back(a.active); }
     a.cv.notify_one();
@@ -181,10 +183,13 @@ void worker() {
         try {
             if (job) {
                 const auto& p = job->profile;
-                if (job->voice ? p.voiceAli : p.ocrAli)
+                auto provider = job->voice ? p.voice : p.ocr;
+                const auto& data = job->voice ? job->audio : job->image.bytes;
+                if (provider == Provider::DeepSeek)
+                    result->text = deepseek(job->key, data, job->voice, job->cancelled);
+                else if (provider == Provider::Bailian)
                     result->text = bailian(p, job->key, job->image, job->audio, job->cancelled);
-                else result->text = recognize(job->voice ? job->audio : job->image.bytes,
-                                              job->voice, p.english, cookie, job->cancelled);
+                else result->text = recognize(data, job->voice, p.english, cookie, job->cancelled);
             } else if (a.keepAlive && !cookie.empty()) refreshCookie(cookie);
         } catch (const std::exception& e) { result->error = errorText(e.what()); }
         if (cookie != previous) updateCookie(cookie, &previous);
@@ -194,13 +199,16 @@ void worker() {
     }
     CoUninitialize();
 }
-bool readyFor(bool ali) {
+bool readyFor(Provider provider) {
     if (busy() || a.editing) return false;
     const auto& p = a.settings.profile;
-    if (ali && (p.model.empty() || p.workspace.empty() || a.settings.key.empty())) {
+    if (provider == Provider::DeepSeek && a.settings.deepKey.empty()) {
+        failed(L"请在设置中填写 DeepSeek API Key"); return false;
+    }
+    if (provider == Provider::Bailian && (p.model.empty() || p.workspace.empty() || a.settings.key.empty())) {
         failed(L"请在设置中填写百炼 Model ID、WorkspaceId 和 API Key"); return false;
     }
-    if (!ali && currentCookie().empty()) { failed(L"请在设置中填写有道 Cookie"); return false; }
+    if (provider == Provider::Youdao && currentCookie().empty()) { failed(L"请在设置中填写有道 Cookie"); return false; }
     return true;
 }
 bool capture(int x, int y, int width, int height) {
@@ -213,7 +221,7 @@ bool capture(int x, int y, int width, int height) {
     return true;
 }
 void startCapture() {
-    if (!readyFor(a.settings.profile.ocrAli)) return;
+    if (!readyFor(a.settings.profile.ocr)) return;
     a.target = rememberTarget(); ShowWindow(a.tip, SW_HIDE);
     a.x = GetSystemMetrics(SM_XVIRTUALSCREEN); a.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     a.width = GetSystemMetrics(SM_CXVIRTUALSCREEN); a.height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -224,7 +232,7 @@ void startCapture() {
 }
 void startRecording() {
     const auto& p = a.settings.profile;
-    if (!readyFor(p.voiceAli)) return;
+    if (!readyFor(p.voice)) return;
     a.target = rememberTarget();
     WAVEFORMATEX format{WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0};
     if (waveInOpen(&a.input, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
@@ -238,7 +246,7 @@ void startRecording() {
         stopAudio(false); failed(L"麦克风录音失败"); return;
     }
     a.recordingStart = GetTickCount64(); a.state = State::Recording;
-    if (p.voiceAli && p.screen) {
+    if (p.voice == Provider::Bailian && p.screen) {
         ShowWindow(a.tip, SW_HIDE);
         POINT point{}; GetCursorPos(&point);
         MONITORINFO monitor{sizeof(MONITORINFO)};
@@ -250,7 +258,8 @@ void startRecording() {
         catch (const std::exception& e) { dropDesktop(); stopAudio(false); failed(errorText(e.what())); return; }
         dropDesktop();
     }
-    tip(p.voiceAli ? L"录音中 · 百炼  |  空格结束  Esc / 右键取消" : p.english ? L"录音中 · 英文  |  空格结束  Esc / 右键取消" : L"录音中 · 中文  |  空格结束  Esc / 右键取消");
+    tip(p.voice == Provider::DeepSeek ? L"录音中 · DeepSeek  |  空格结束  Esc / 右键取消" :
+        p.voice == Provider::Bailian ? L"录音中 · 百炼  |  空格结束  Esc / 右键取消" : p.english ? L"录音中 · 英文  |  空格结束  Esc / 右键取消" : L"录音中 · 中文  |  空格结束  Esc / 右键取消");
 }
 void finishRecording() {
     if (a.state != State::Recording) return;
@@ -378,7 +387,7 @@ LRESULT CALLBACK tipProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 void applyProfile() {
     const auto& p = a.settings.profile;
-    a.keepAlive = !p.ocrAli || !p.voiceAli;
+    a.keepAlive = p.ocr == Provider::Youdao || p.voice == Provider::Youdao;
 }
 void menu() {
     if (a.editing || busy()) return;
@@ -393,7 +402,7 @@ void menu() {
     AppendMenuW(menu, MF_STRING, 10, L"截图识别  Ctrl+Shift+S");
     AppendMenuW(menu, MF_STRING, 11, L"语音识别  Ctrl+Shift+H");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    if (!p.voiceAli) {
+    if (p.voice == Provider::Youdao) {
         AppendMenuW(menu, MF_STRING | (!p.english ? MF_CHECKED : 0), 12, L"语音：中文");
         AppendMenuW(menu, MF_STRING | (p.english ? MF_CHECKED : 0), 13, L"语音：English");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);

@@ -12,6 +12,7 @@ namespace fs = std::filesystem;
 using std::wstring;
 constexpr wchar_t SettingsKey[] = L"Software\\ShotOcr";
 constexpr wchar_t CookieValue[] = L"OcrCookie";
+constexpr wchar_t DeepKeyValue[] = L"DeepSeekApiKey";
 constexpr wchar_t KeyValue[] = L"BailianApiKey";
 
 std::wstring readSecret(const wchar_t* name) {
@@ -89,6 +90,7 @@ Settings loadSettings() {
     Settings s;
     s.cookie = readSecret(CookieValue);
     s.key = readSecret(KeyValue);
+    s.deepKey = readSecret(DeepKeyValue);
     auto names = profileNames();
     if (names.empty()) {
         s.name = L"默认";
@@ -132,9 +134,11 @@ LRESULT CALLBACK hint(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PT
     return result;
 }
 void layout(HWND h) {
-    bool ocr = indexOf(h, 105) == 1, voice = indexOf(h, 106) == 1;
-    bool visible[] = {!ocr || !voice, !voice, ocr || voice, ocr || voice, ocr || voice,
-                      ocr, ocr, voice, voice, voice, voice};
+    auto image = Provider(indexOf(h,105)), audio = Provider(indexOf(h,106));
+    bool ocr = image == Provider::Bailian, voice = audio == Provider::Bailian;
+    bool visible[] = {image == Provider::Youdao || audio == Provider::Youdao, audio == Provider::Youdao,
+                       ocr || voice, ocr || voice, ocr || voice,
+                      ocr, ocr, voice, voice, voice, voice, image == Provider::DeepSeek || audio == Provider::DeepSeek};
     int y = 51;
     auto place = [&](int id, int top, bool show) {
         HWND control = GetDlgItem(h, id);
@@ -147,10 +151,10 @@ void layout(HWND h) {
     place(207, y+2, ocr); place(107, y, ocr);
     place(208, y+2, voice); place(108, y, voice);
     if (ocr || voice) y += 20;
-    for (int id = 110; id <= 120; ++id) {
+    for (int id = 110; id <= 121; ++id) {
         bool show = visible[id-110];
         place(id+100, y+2, show); place(id, y, show);
-        if (show) y += id >= 115 && id != 119 ? 40 : 20;
+        if (show) y += (id >= 115 && id <= 118) || id == 120 ? 40 : 20;
     }
     place(IDOK, y+2, true); place(IDCANCEL, y+2, true);
     RECT bounds{}, client{}, size{0,0,0,y+25};
@@ -169,7 +173,7 @@ struct Editor {
     wstring name;
     void collect(HWND h) {
         auto& p = profiles.at(name);
-        p.ocrAli = indexOf(h,105)==1; p.voiceAli = indexOf(h,106)==1;
+        p.ocr = Provider(indexOf(h,105)); p.voice = Provider(indexOf(h,106));
         p.ocrEffort = value(h,107); p.voiceEffort = value(h,108);
         p.english = indexOf(h,111)==1;
         p.model = value(h,112); p.workspace = value(h,113);
@@ -186,7 +190,7 @@ struct Editor {
             if (entry.first == name) choose(h,100,i);
         }
         EnableWindow(GetDlgItem(h,104), profiles.size()>1);
-        choose(h,105,p.ocrAli); choose(h,106,p.voiceAli); choose(h,111,p.english);
+        choose(h,105,int(p.ocr)); choose(h,106,int(p.voice)); choose(h,111,p.english);
         ComboBox_SelectString(GetDlgItem(h,107), -1, p.ocrEffort.c_str());
         ComboBox_SelectString(GetDlgItem(h,108), -1, p.voiceEffort.c_str());
         set(h,112,p.model); set(h,113,p.workspace);
@@ -224,11 +228,11 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto& e = *reinterpret_cast<Editor*>(GetWindowLongPtrW(h,DWLP_USER));
     auto& s = e.settings;
     if (msg == WM_INITDIALOG) {
-        items(h,105,{L"有道",L"阿里百炼"}); items(h,106,{L"有道",L"阿里百炼"});
+        items(h,105,{L"有道",L"阿里百炼",L"DeepSeek"}); items(h,106,{L"有道",L"阿里百炼",L"DeepSeek"});
         for (int id : {107,108}) items(h,id,{L"none",L"low",L"medium",L"xhigh"});
         items(h,111,{L"中文",L"English"});
         items(h,119,{L"不上传",L"720 px",L"1080 px",L"1440 px",L"1920 px",L"原图"});
-        set(h,110,s.cookie); set(h,114,s.key);
+        set(h,110,s.cookie); set(h,114,s.key); set(h,121,s.deepKey);
         static const Profile defaults;
         auto cue = [&](int id, LPCWSTR str) { SetWindowSubclass(GetDlgItem(h,id),hint,1,(DWORD_PTR)str); };
         cue(115,defaults.ocrSystem.c_str()); cue(116,L"例如：保留表格结构和换行。");
@@ -260,9 +264,10 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         e.profiles.erase(e.name); e.name = e.profiles.begin()->first; e.display(h);
     } else if (id == IDOK) {
         e.collect(h);
-        auto cookie = value(h,110), key = value(h,114);
+        auto cookie = value(h,110), key = value(h,114), deepKey = value(h,121);
         try {
-            if ((key != s.key && !saveSecret(KeyValue,key)) || (cookie != s.cookie && !saveCookie(cookie)))
+            if ((deepKey != s.deepKey && !saveSecret(DeepKeyValue,deepKey)) ||
+                (key != s.key && !saveSecret(KeyValue,key)) || (cookie != s.cookie && !saveCookie(cookie)))
                 throw std::runtime_error("Credentials");
             for (auto& [name, profile] : e.profiles) {
                 auto json = serialize(profile);
@@ -276,7 +281,7 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 });
                 if (!retained) fs::remove(file(old.first));
             }
-            s = {e.name,key,cookie,e.profiles.at(e.name)};
+            s = {e.name,key,cookie,deepKey,e.profiles.at(e.name)};
             EndDialog(h,IDOK);
         } catch (const std::exception&) {
             MessageBoxW(h,L"无法保存配置或凭据，请检查文件名和写入权限。",L"ShotOcr",MB_ICONERROR);
