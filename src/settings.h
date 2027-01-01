@@ -3,6 +3,7 @@
 
 struct Settings {
     std::wstring name, key, cookie, deepKey;
+    XfyunKeys xf;
     Profile profile;
 };
 Settings loadSettings();

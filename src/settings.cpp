@@ -91,6 +91,7 @@ Settings loadSettings() {
     s.cookie = readSecret(CookieValue);
     s.key = readSecret(KeyValue);
     s.deepKey = readSecret(DeepKeyValue);
+    s.xf = {readSecret(L"XfyunAppId"), readSecret(L"XfyunApiKey"), readSecret(L"XfyunApiSecret")};
     auto names = profileNames();
     if (names.empty()) {
         s.name = L"默认";
@@ -136,9 +137,10 @@ LRESULT CALLBACK hint(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PT
 void layout(HWND h) {
     auto image = Provider(indexOf(h,105)), audio = Provider(indexOf(h,106));
     bool ocr = image == Provider::Bailian, voice = audio == Provider::Bailian;
+    bool xf = audio == Provider::Xfyun;
     bool visible[] = {image == Provider::Youdao || audio == Provider::Youdao, audio == Provider::Youdao,
                        ocr || voice, ocr || voice, ocr || voice,
-                      ocr, ocr, voice, voice, voice, voice, image == Provider::DeepSeek || audio == Provider::DeepSeek};
+                      ocr, ocr, voice, voice, voice, voice, image == Provider::DeepSeek || audio == Provider::DeepSeek, xf, xf, xf};
     int y = 51;
     auto place = [&](int id, int top, bool show) {
         HWND control = GetDlgItem(h, id);
@@ -151,7 +153,7 @@ void layout(HWND h) {
     place(207, y+2, ocr); place(107, y, ocr);
     place(208, y+2, voice); place(108, y, voice);
     if (ocr || voice) y += 20;
-    for (int id = 110; id <= 121; ++id) {
+    for (int id = 110; id <= 124; ++id) {
         bool show = visible[id-110];
         place(id+100, y+2, show); place(id, y, show);
         if (show) y += (id >= 115 && id <= 118) || id == 120 ? 40 : 20;
@@ -228,11 +230,12 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto& e = *reinterpret_cast<Editor*>(GetWindowLongPtrW(h,DWLP_USER));
     auto& s = e.settings;
     if (msg == WM_INITDIALOG) {
-        items(h,105,{L"有道",L"阿里百炼",L"DeepSeek"}); items(h,106,{L"有道",L"阿里百炼",L"DeepSeek"});
+        items(h,105,{L"有道",L"阿里百炼",L"DeepSeek"}); items(h,106,{L"有道",L"阿里百炼",L"DeepSeek",L"讯飞"});
         for (int id : {107,108}) items(h,id,{L"none",L"low",L"medium",L"xhigh"});
         items(h,111,{L"中文",L"English"});
         items(h,119,{L"不上传",L"720 px",L"1080 px",L"1440 px",L"1920 px",L"原图"});
         set(h,110,s.cookie); set(h,114,s.key); set(h,121,s.deepKey);
+        set(h,122,s.xf.appId); set(h,123,s.xf.key); set(h,124,s.xf.secret);
         static const Profile defaults;
         auto cue = [&](int id, LPCWSTR str) { SetWindowSubclass(GetDlgItem(h,id),hint,1,(DWORD_PTR)str); };
         cue(115,defaults.ocrSystem.c_str()); cue(116,L"例如：保留表格结构和换行。");
@@ -265,8 +268,12 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     } else if (id == IDOK) {
         e.collect(h);
         auto cookie = value(h,110), key = value(h,114), deepKey = value(h,121);
+        XfyunKeys xf{value(h,122), value(h,123), value(h,124)};
         try {
-            if ((deepKey != s.deepKey && !saveSecret(DeepKeyValue,deepKey)) ||
+            if ((xf.appId != s.xf.appId && !saveSecret(L"XfyunAppId",xf.appId)) ||
+                (xf.key != s.xf.key && !saveSecret(L"XfyunApiKey",xf.key)) ||
+                (xf.secret != s.xf.secret && !saveSecret(L"XfyunApiSecret",xf.secret)) ||
+                (deepKey != s.deepKey && !saveSecret(DeepKeyValue,deepKey)) ||
                 (key != s.key && !saveSecret(KeyValue,key)) || (cookie != s.cookie && !saveCookie(cookie)))
                 throw std::runtime_error("Credentials");
             for (auto& [name, profile] : e.profiles) {
@@ -281,7 +288,7 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 });
                 if (!retained) fs::remove(file(old.first));
             }
-            s = {e.name,key,cookie,deepKey,e.profiles.at(e.name)};
+            s = {e.name,key,cookie,deepKey,xf,e.profiles.at(e.name)};
             EndDialog(h,IDOK);
         } catch (const std::exception&) {
             MessageBoxW(h,L"无法保存配置或凭据，请检查文件名和写入权限。",L"ShotOcr",MB_ICONERROR);

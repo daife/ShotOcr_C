@@ -21,7 +21,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr UINT TrayMessage = WM_APP + 1, DoneMessage = WM_APP + 2, CancelMessage = WM_APP + 3, StopMessage = WM_APP + 4;
 enum class State { Idle, Selecting, Recording, Recognizing, Pasting };
-struct Job { unsigned id; Bytes audio; Image image; bool voice; Profile profile; std::wstring key; std::atomic_bool cancelled{false}; };
+struct Job { unsigned id; Bytes audio; Image image; bool voice; Profile profile; std::wstring key; XfyunKeys xf; std::atomic_bool cancelled{false}; };
 struct Result { std::shared_ptr<Job> job; std::wstring text, error; };
 struct Target {
     HWND root = nullptr, focus = nullptr;
@@ -150,7 +150,8 @@ void submit(Image image, Bytes audio = {}) {
     a.active->image = std::move(image); a.active->audio = std::move(audio);
     a.active->profile = a.settings.profile;
     auto provider = a.active->voice ? a.settings.profile.voice : a.settings.profile.ocr;
-    a.active->key = provider == Provider::DeepSeek ? a.settings.deepKey : a.settings.key;
+    if (provider == Provider::Xfyun) a.active->xf = a.settings.xf;
+    else a.active->key = provider == Provider::DeepSeek ? a.settings.deepKey : a.settings.key;
     a.state = State::Recognizing; tip(L"正在识别…  Esc / 右键取消");
     { std::lock_guard<std::mutex> lock(a.mutex); a.queue.push_back(a.active); }
     a.cv.notify_one();
@@ -185,7 +186,9 @@ void worker() {
                 const auto& p = job->profile;
                 auto provider = job->voice ? p.voice : p.ocr;
                 const auto& data = job->voice ? job->audio : job->image.bytes;
-                if (provider == Provider::DeepSeek)
+                if (provider == Provider::Xfyun)
+                    result->text = xfyun(job->xf, data, job->cancelled);
+                else if (provider == Provider::DeepSeek)
                     result->text = deepseek(job->key, data, job->voice, job->cancelled);
                 else if (provider == Provider::Bailian)
                     result->text = bailian(p, job->key, job->image, job->audio, job->cancelled);
@@ -202,6 +205,10 @@ void worker() {
 bool readyFor(Provider provider) {
     if (busy() || a.editing) return false;
     const auto& p = a.settings.profile;
+    const auto& xf = a.settings.xf;
+    if (provider == Provider::Xfyun && (xf.appId.empty() || xf.key.empty() || xf.secret.empty())) {
+        failed(L"请在设置中填写讯飞 APPID、API Key 和 API Secret"); return false;
+    }
     if (provider == Provider::DeepSeek && a.settings.deepKey.empty()) {
         failed(L"请在设置中填写 DeepSeek API Key"); return false;
     }
@@ -258,14 +265,15 @@ void startRecording() {
         catch (const std::exception& e) { dropDesktop(); stopAudio(false); failed(errorText(e.what())); return; }
         dropDesktop();
     }
-    tip(p.voice == Provider::DeepSeek ? L"录音中 · DeepSeek  |  空格结束  Esc / 右键取消" :
+    tip(p.voice == Provider::Xfyun ? L"录音中 · 讯飞  |  空格结束  Esc / 右键取消" :
+        p.voice == Provider::DeepSeek ? L"录音中 · DeepSeek  |  空格结束  Esc / 右键取消" :
         p.voice == Provider::Bailian ? L"录音中 · 百炼  |  空格结束  Esc / 右键取消" : p.english ? L"录音中 · 英文  |  空格结束  Esc / 右键取消" : L"录音中 · 中文  |  空格结束  Esc / 右键取消");
 }
 void finishRecording() {
     if (a.state != State::Recording) return;
     Bytes pcm = stopAudio(true);
     if (pcm.empty()) { failed(L"没有录到声音"); return; }
-    submit(std::move(a.screen), wav(pcm));
+    submit(std::move(a.screen), a.settings.profile.voice == Provider::Xfyun ? std::move(pcm) : wav(pcm));
 }
 bool writeClipboard(const std::wstring& text) {
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));

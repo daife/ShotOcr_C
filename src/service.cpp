@@ -1,6 +1,7 @@
 #include "service.h"
 #include <winhttp.h>
 #include <wincrypt.h>
+#include <bcrypt.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <map>
@@ -310,11 +311,15 @@ std::wstring recognize(const Bytes& data, bool voice, bool english, std::wstring
 }
 
 namespace {
-std::string quoteJson(const std::wstring& value) {
+std::string utf8(const std::wstring& value) {
     int n = WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(), nullptr, 0, nullptr, nullptr);
-    std::string bytes(n, 0), out = "\"";
+    std::string bytes(n, 0);
     WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(), bytes.data(), n, nullptr, nullptr);
-    for (unsigned char ch : bytes) {
+    return bytes;
+}
+std::string quoteJson(const std::wstring& value) {
+    std::string out = "\"";
+    for (unsigned char ch : utf8(value)) {
         if (ch < 32) {
             char escape[7]; sprintf_s(escape, "\\u%04x", ch); out += escape;
         } else {
@@ -334,6 +339,7 @@ Json objectJson(const std::string& input) {
 
 std::string serialize(const Profile& p) {
     auto name = [](Provider p) {
+        if (p == Provider::Xfyun) return "xfyun";
         return p == Provider::DeepSeek ? "deepseek" : p == Provider::Bailian ? "bailian" : "youdao";
     };
     auto flag = [](bool b) { return b ? "true" : "false"; };
@@ -363,7 +369,7 @@ Profile parseProfile(const std::string& json) {
         return Provider::Youdao;
     };
     p.ocr = provider("ocrProvider", "ocrAli");
-    p.voice = provider("voiceProvider", "voiceAli");
+    p.voice = j.at("voiceProvider").text == "xfyun" ? Provider::Xfyun : provider("voiceProvider", "voiceAli");
     p.english = j.at("english").text == "true";
     p.trayClickVoice = j.at("trayClickVoice").text == "true";
     p.screen = std::stoi(j.at("screen").text);
@@ -377,6 +383,82 @@ Profile parseProfile(const std::string& json) {
     p.before = wide(j.at("before").text);
     p.after = wide(j.at("after").text);
     return p;
+}
+
+std::wstring xfyun(const XfyunKeys& keys, const Bytes& pcm, const std::atomic_bool& stop) {
+    cancelled(stop);
+    const std::string host = "iat.cn-huabei-1.xf-yun.com";
+    SYSTEMTIME now;
+    GetSystemTime(&now);
+    wchar_t time[WINHTTP_TIME_FORMAT_BUFSIZE];
+    network(WinHttpTimeFromSystemTime(&now, time));
+    auto date = utf8(time), secret = utf8(keys.secret);
+    std::string source = "host: " + host + "\ndate: " + date + "\nGET /v1 HTTP/1.1";
+    Bytes hash(32);
+    if (BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, (PUCHAR)secret.data(), (ULONG)secret.size(),
+                   (PUCHAR)source.data(), (ULONG)source.size(), hash.data(), (ULONG)hash.size()) < 0)
+        throw std::runtime_error("Xfyun signature failed");
+    auto auth = "api_key=" + quoteJson(keys.key) + ", algorithm=\"hmac-sha256\", headers=\"host date request-line\", signature=\"" + base64(hash) + "\"";
+    auto path = wide("/v1?host=" + host + "&date=" + urlEncode(date) + "&authorization=" + urlEncode(base64(Bytes(auth.begin(), auth.end()))));
+
+    Internet session(WinHttpOpen(L"ShotOcr/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
+    network(WinHttpSetTimeouts(session, 10000, 10000, 15000, 15000));
+    Internet connection(WinHttpConnect(session, wide(host).c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
+    Internet request(WinHttpOpenRequest(connection, L"GET", path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE));
+    network(WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0));
+    network(WinHttpSendRequest(request, nullptr, 0, nullptr, 0, 0, 0));
+    network(WinHttpReceiveResponse(request, nullptr));
+    Internet socket(WinHttpWebSocketCompleteUpgrade(request, 0));
+    auto checkSocket = [](DWORD error) {
+        if (error) throw std::runtime_error("Xfyun WebSocket error " + std::to_string(error));
+    };
+    auto header = "{\"header\":{\"app_id\":" + quoteJson(keys.appId) + ",\"status\":";
+    for (size_t pos = 0; ; pos += 1024) {
+        cancelled(stop);
+        bool last = pos >= pcm.size();
+        std::string status = last ? "2" : pos ? "1" : "0";
+        std::string frame = header + status + "},";
+        if (!pos) frame += R"("parameter":{"iat":{"domain":"spark_asr_v2","language":"zh_cn","accent":"mandarin","result":{"encoding":"utf8","compress":"raw","format":"json"}}},)";
+        frame += R"("payload":{"audio":{"encoding":"raw","sample_rate":16000,"channels":1,"bit_depth":16,"seq":)" +
+                 std::to_string(pos / 1024 + 1) + ",\"status\":" + status + ",\"audio\":\"";
+        if (!last) frame += base64(Bytes(pcm.begin() + pos, pcm.begin() + std::min(pos + 1024, pcm.size())));
+        frame += "\"}}}";
+        checkSocket(WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, frame.data(), (DWORD)frame.size()));
+        if (last) break;
+        Sleep(40);
+    }
+
+    std::string text, message;
+    for (;;) {
+        cancelled(stop);
+        char buffer[8192];
+        DWORD size;
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+        checkSocket(WinHttpWebSocketReceive(socket, buffer, sizeof(buffer), &size, &type));
+        if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) throw std::runtime_error("Xfyun connection closed");
+        message.append(buffer, size);
+        if (type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE) continue;
+        auto root = objectJson(message);
+        message.clear();
+        const auto& h = root.at("header");
+        if (h.at("code").text != "0") throw std::runtime_error("Xfyun " + h.at("code").text + ": " + h.at("message").text);
+        const auto& encoded = root.at("payload").at("result").at("text").text;
+        if (!encoded.empty()) {
+            DWORD n = (DWORD)encoded.size();
+            std::string json(n, 0);
+            if (!CryptStringToBinaryA(encoded.data(), n, CRYPT_STRING_BASE64, (BYTE*)json.data(), &n, nullptr, nullptr))
+                throw std::runtime_error("Invalid Xfyun result");
+            json.resize(n);
+            auto result = objectJson(json);
+            for (const auto& word : result.at("ws").array) {
+                const auto& candidates = word.at("cw").array;
+                if (!candidates.empty()) text += candidates.front().at("w").text;
+            }
+        }
+        if (h.at("status").text == "2") break;
+    }
+    if (text.empty()) throw std::runtime_error("No text recognized");
+    return wide(text);
 }
 
 std::wstring deepseek(const std::wstring& key, const Bytes& data, bool voice, const std::atomic_bool& stop) {

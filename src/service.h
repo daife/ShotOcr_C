@@ -7,7 +7,9 @@
 using Bytes = std::vector<unsigned char>;
 std::string base64(const Bytes& bytes);
 std::string urlEncode(const std::string& text);
-enum class Provider { Youdao, Bailian, DeepSeek };
+enum class Provider { Youdao, Bailian, DeepSeek, Xfyun };
+struct XfyunKeys { std::wstring appId, key, secret; };
+std::wstring xfyun(const XfyunKeys& keys, const Bytes& pcm, const std::atomic_bool& stop);
 struct Profile {
     Provider ocr = Provider::Youdao, voice = Provider::Youdao;
     bool english = false, trayClickVoice = false;
